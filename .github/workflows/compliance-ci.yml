@@ -1,0 +1,100 @@
+name: Sovereign AI Compliance & IaC Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  OPA_VERSION: "1.4.2"
+  CONFTEST_VERSION: "0.62.0"
+  EXPECTED_FIXTURE_VIOLATIONS: "6"
+
+jobs:
+  policy-as-code-opa:
+    name: OPA / Conftest Policy Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install OPA & Conftest
+        run: |
+          curl -fsSL -o /usr/local/bin/opa "https://github.com/open-policy-agent/opa/releases/download/v${OPA_VERSION}/opa_linux_amd64_static"
+          chmod +x /usr/local/bin/opa
+          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /usr/local/bin conftest
+          opa version
+          conftest --version
+
+      - name: Rego format & strict check
+        run: |
+          opa fmt --fail policies/opa
+          opa check --strict policies/opa
+
+      - name: Rego unit tests
+        run: opa test policies/opa -v
+
+      - name: Negative proof - Conftest must block the non-compliant fixture
+        run: |
+          set +e
+          conftest test examples/non-compliant-pr/plan-fixture.json -p policies/opa --output table
+          EXIT_CODE=$?
+          set -e
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            echo "ERROR: Conftest did not block the non-compliant plan fixture."
+            exit 1
+          fi
+          COUNT=$(conftest test examples/non-compliant-pr/plan-fixture.json -p policies/opa --output json | jq '[.[].failures // [] | length] | add')
+          if [ "$COUNT" -ne "$EXPECTED_FIXTURE_VIOLATIONS" ]; then
+            echo "ERROR: expected $EXPECTED_FIXTURE_VIOLATIONS violations, got $COUNT."
+            exit 1
+          fi
+          echo "SUCCESS: Conftest caught all $COUNT intentional violations."
+
+  terraform-validation:
+    name: Terraform Validate & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: "1.12.2"
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: Validate & test (mock providers)
+        working-directory: environments/eu-prod
+        run: |
+          terraform init -backend=false
+          terraform validate
+          terraform test
+
+      - name: Module compliance tests (assertions on planned resources)
+        run: |
+          for m in data-foundation security-governance foundry-core; do
+            terraform -chdir=modules/$m init -backend=false
+            terraform -chdir=modules/$m test
+          done
+
+  iac-security-scan:
+    name: Trivy IaC Misconfiguration Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Trivy config scan (HIGH, CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: "v0.71.1"
+          scan-type: "config"
+          scan-ref: "."
+          skip-dirs: "examples/non-compliant-pr"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"
+          hide-progress: true
